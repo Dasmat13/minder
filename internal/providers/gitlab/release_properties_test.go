@@ -6,8 +6,10 @@ package gitlab
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -638,4 +640,86 @@ func TestGetPropertiesForRelease_ErrorStatus(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantMsg)
 		})
 	}
+}
+
+type trackingBody struct {
+	io.ReadCloser
+	closed atomic.Bool
+}
+
+func (b *trackingBody) Close() error {
+	b.closed.Store(true)
+	return b.ReadCloser.Close()
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestGetCommitBranchRefsClosesBodyOnRetry(t *testing.T) {
+	t.Parallel()
+
+	var attempts atomic.Int32
+	bodies := make([]*trackingBody, 0, 2)
+
+	cli := newTestGitlabClientWithServer(t, "https://gitlab.example.com")
+	cli.cli = &http.Client{
+		Transport: roundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			attempt := attempts.Add(1)
+			status := http.StatusOK
+			payload := `[{"name":"main","type":"branch"}]`
+			if attempt == 1 {
+				status = http.StatusInternalServerError
+				payload = `internal error`
+			}
+			body := &trackingBody{ReadCloser: io.NopCloser(strings.NewReader(payload))}
+			bodies = append(bodies, body)
+			return &http.Response{
+				StatusCode: status,
+				Body:       body,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+			}, nil
+		}),
+	}
+
+	refs, err := cli.getCommitBranchRefs(context.Background(), "100", "abc123")
+	require.NoError(t, err)
+	require.Len(t, refs, 1)
+	assert.Equal(t, int32(2), attempts.Load())
+	require.Len(t, bodies, 2)
+	assert.True(t, bodies[0].closed.Load(), "expected non-200 response body to be closed before retry")
+	assert.True(t, bodies[1].closed.Load(), "expected final response body to be closed")
+}
+
+func TestGetPropertiesForRelease_EmptyCommitID(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/projects/100/releases/v1.0.0", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&gitlablib.Release{TagName: "v1.0.0"})
+	})
+	mux.HandleFunc("/projects/100", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(&gitlablib.Project{
+			ID:                100,
+			Name:              "repo",
+			Namespace:         &gitlablib.ProjectNamespace{FullPath: "org"},
+			PathWithNamespace: "org/repo",
+		})
+	})
+
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+
+	props, err := newTestGitlabClientWithServer(t, server.URL).getPropertiesForRelease(
+		context.Background(), properties.NewProperties(map[string]any{
+			properties.PropertyUpstreamID: "1",
+			ReleasePropertyProjectID:      "100",
+			ReleasePropertyTag:            "v1.0.0",
+		}))
+	require.ErrorContains(t, err, "release has no commit ID")
+	require.Nil(t, props)
 }

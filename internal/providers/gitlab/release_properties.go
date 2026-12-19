@@ -79,6 +79,10 @@ func (c *gitlabClient) getPropertiesForRelease(
 		return nil, fmt.Errorf("failed to get project: %w", err)
 	}
 
+	if release.Commit.ID == "" {
+		return nil, fmt.Errorf("release has no commit ID")
+	}
+
 	// Get the commit refs for the release
 	refs, err := c.getCommitBranchRefs(ctx, pid, release.Commit.ID)
 	if err != nil {
@@ -120,10 +124,14 @@ func (c *gitlabClient) getCommitBranchRefs(
 
 			resp, err = c.Do(ctx, req)
 			if err != nil {
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
 				return fmt.Errorf("failed to get commit refs: %w", err)
 			}
 
 			if resp.StatusCode != http.StatusOK {
+				_ = resp.Body.Close()
 				return fmt.Errorf("failed to get commit refs: HTTP Status %d", resp.StatusCode)
 			}
 
